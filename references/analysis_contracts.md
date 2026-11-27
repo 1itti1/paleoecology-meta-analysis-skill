@@ -63,7 +63,19 @@ result = run_analysis(plan, records, time_grid=np.array([50., 150.]),
                       n_members=200, random_state=42)
 ```
 
-The CLI checks a plan without fitting:
+The CLI checks a plan or runs a full CSV/JSON workflow from any working directory:
+
+```bash
+python scripts/cli.py check-env
+python scripts/cli.py validate-plan assets/analysis_plan.json
+python scripts/cli.py run \
+  --plan assets/analysis_plan.json \
+  --data assets/examples/synthetic_multi_proxy.csv \
+  --grid-start 0 --grid-end 200 --grid-step 50 \
+  --n-members 200 --seed 42 --lopo --output ./demo_out
+```
+
+The legacy plan-check entry point remains available:
 
 ```bash
 python scripts/analysis_contracts.py assets/analysis_plan.json
@@ -113,11 +125,12 @@ eligibility, publication integrity or ecological interpretation.
 ## Source and implementation boundary
 
 The routing, staged extraction, independent-cluster and provenance concepts
-were adapted from the locally reviewed EasyMeta workflow on 2026-10-22. This
-skill is self-contained and does not copy EasyMeta's full systematic-review
-pipeline or require a separate installation. PRISMA/ROSES reporting, study
-selection and risk-of-bias appraisal belong in a review project when those
-products are requested.
+were adapted from methodological principles reviewed in the EasyMeta
+evidence-synthesis framework (a separate systematic-review methodology
+reference). This skill is self-contained and does not copy a full
+systematic-review pipeline or require any external review package. PRISMA/ROSES
+reporting, study selection and risk-of-bias appraisal belong in a review
+project when those products are requested.
 
 For dependent study effects, distinguish sampling V, random-effects structure
 and coefficient inference: [metafor rma.mv documentation](https://wviechtb.github.io/metafor/reference/rma.mv.html).

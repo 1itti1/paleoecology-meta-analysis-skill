@@ -225,10 +225,15 @@ def zscore_standardize(
     if baseline_period is not None:
         if ages is None:
             raise ValueError('使用 baseline_period 时必须提供 ages。')
+        if len(baseline_period) != 2:
+            raise ValueError('baseline_period 必须是长度为 2 的 (start, end) 区间。')
+        start, end = float(baseline_period[0]), float(baseline_period[1])
+        if not np.isfinite(start) or not np.isfinite(end) or start > end:
+            raise ValueError('baseline_period 必须是有限且满足 start <= end 的数值区间。')
         age_arr = as_float_array(ages, 'ages', ndim=1, allow_nan=False)
         if len(age_arr) != len(data):
             raise ValueError('ages 必须与 data 的行数一致。')
-        baseline_mask = (age_arr >= baseline_period[0]) & (age_arr <= baseline_period[1])
+        baseline_mask = (age_arr >= start) & (age_arr <= end)
         if not np.any(baseline_mask):
             raise ValueError('baseline_period 内没有有效样本。')
     else:
@@ -284,6 +289,8 @@ def resample_to_grid(
     values: np.ndarray,
     time_grid: np.ndarray,
     age_ensembles: Optional[np.ndarray] = None,
+    *,
+    max_gap: Optional[float] = None,
 ) -> Dict:
     """Kaufman 2020：重采样到统一时间网格。
 
@@ -301,6 +308,9 @@ def resample_to_grid(
         统一时间网格 (n_bins,)。
     age_ensembles : np.ndarray, optional
         年龄集合 (n_members, n_depths)，用于传播年龄不确定性。
+    max_gap : float, optional
+        允许线性插值的最大相邻观测时间间隔；超过此间隔的内插网格点返回 NaN，
+        避免跨沉积间断强行连线。
 
     Returns
     -------
@@ -326,7 +336,7 @@ def resample_to_grid(
             for t in range(n_vars):
                 resampled[m, :, t] = interpolate_no_extrapolation(
                     age_ensembles[m], value_arr[:, t], grid,
-                    name=f'age_member_{m}',
+                    name=f'age_member_{m}', max_gap=max_gap,
                 )
         if n_vars == 1:
             resampled = resampled[:, :, 0]
@@ -335,13 +345,14 @@ def resample_to_grid(
             'time_grid': grid,
             'n_bins': len(grid),
             'extrapolation': 'nan',
+            'max_gap': max_gap,
         }
 
     n_vars = value_arr.shape[1]
     resampled = np.full((len(grid), n_vars), np.nan)
     for t in range(n_vars):
         resampled[:, t] = interpolate_no_extrapolation(
-            age_arr, value_arr[:, t], grid, name=f'variable_{t}'
+            age_arr, value_arr[:, t], grid, name=f'variable_{t}', max_gap=max_gap,
         )
     if n_vars == 1:
         resampled = resampled[:, 0]
@@ -350,6 +361,7 @@ def resample_to_grid(
         'time_grid': grid,
         'n_bins': len(grid),
         'extrapolation': 'nan',
+        'max_gap': max_gap,
     }
 
 
@@ -498,13 +510,16 @@ def harmonize_names(
         {'harmonized_df': pd.DataFrame, 'n_renamed': int, 'unmapped': list}
     """
     harmonized = data_df.rename(columns=mapping_dict)
-    # 合并同名列
+    # 合并同名列：避免对重复列标签直接赋值导致广播破坏数据，并用 min_count=1 保留全缺失行
     if harmonized.columns.duplicated().any():
-        dup_cols = harmonized.columns[harmonized.columns.duplicated()].unique()
-        for col in dup_cols:
+        merged_cols = {}
+        for col in dict.fromkeys(harmonized.columns):
             mask = harmonized.columns == col
-            harmonized[col] = harmonized.loc[:, mask].sum(axis=1)
-        harmonized = harmonized.loc[:, ~harmonized.columns.duplicated()]
+            if int(mask.sum()) == 1:
+                merged_cols[col] = harmonized.iloc[:, int(np.flatnonzero(mask)[0])]
+            else:
+                merged_cols[col] = harmonized.loc[:, mask].sum(axis=1, min_count=1)
+        harmonized = pd.DataFrame(merged_cols, index=data_df.index)
 
     n_renamed = sum(1 for k, v in mapping_dict.items() if k in data_df.columns)
     unmapped = [c for c in data_df.columns if c not in mapping_dict]
@@ -523,6 +538,9 @@ def record_preservation_bias(
     sensitive_taxa: Optional[List[str]] = None,
     tolerant_taxa: Optional[List[str]] = None,
     preset: Optional[str] = None,
+    *,
+    taxa_columns: Optional[List[str]] = None,
+    count_sum: Optional[Union[str, np.ndarray, pd.Series]] = None,
 ) -> Dict:
     """分类群保存偏倚记录（多环境预设插件）。
 
@@ -544,7 +562,8 @@ def record_preservation_bias(
     Parameters
     ----------
     data_df : pd.DataFrame
-        分类群百分比数据。
+        分类群计数或百分比数据。若表内同时保留了 age/depth/site_id 等元数据列，
+        请显式传入 ``taxa_columns`` 或 ``count_sum`` 避免污染分母。
     proxy_type : str, optional
         代理类型（'pollen'/'diatom'/'foraminifera' 等），用于查找预设。
     environment : str, optional
@@ -555,6 +574,10 @@ def record_preservation_bias(
         保存耐受分类群列表。提供时覆盖预设。
     preset : str, optional
         直接指定预设键名（如 'pollen-karst'），优先于 proxy_type×environment。
+    taxa_columns : list, optional
+        显式指定参与分母求和的分类群列。默认排除常见元数据列并仅选数值列。
+    count_sum : str or array-like, optional
+        显式分母列名或与行对齐的花粉/代理总数序列。
 
     Returns
     -------
@@ -562,6 +585,8 @@ def record_preservation_bias(
         {'sensitive_ratio': pd.Series, 'tolerant_ratio': pd.Series,
          'bias_index': pd.Series, 'preset': str, 'note': str}
     """
+    if not isinstance(data_df, pd.DataFrame):
+        raise TypeError('data_df 必须是 pandas DataFrame。')
     # 解析预设
     preset_key = preset if preset is not None else f'{proxy_type}-{environment}'
     preset_data = PRESERVATION_BIAS_PRESETS.get(preset_key, {})
@@ -572,31 +597,73 @@ def record_preservation_bias(
 
     if not sensitive or not tolerant:
         return {
-            'sensitive_ratio': pd.Series(np.nan, index=data_df.index),
-            'tolerant_ratio': pd.Series(np.nan, index=data_df.index),
-            'bias_index': pd.Series(np.nan, index=data_df.index),
+            'sensitive_ratio': pd.Series(np.nan, index=data_df.index, dtype=float),
+            'tolerant_ratio': pd.Series(np.nan, index=data_df.index, dtype=float),
+            'bias_index': pd.Series(np.nan, index=data_df.index, dtype=float),
             'preset': preset_key,
+            'sensitive_present': [],
+            'tolerant_present': [],
             'note': f'未找到预设 {preset_key} 且未提供 sensitive/tolerant 列表。'
                     f'可用预设: {list(PRESERVATION_BIAS_PRESETS.keys())}',
         }
 
+    metadata_cols = {
+        'site_id', 'sample_id', 'depth', 'age', 'age_error', 'lat', 'lon',
+        'elevation', 'count_sum', 'total_count', 'pollen_sum',
+    }
+    if taxa_columns is not None:
+        missing_cols = [c for c in taxa_columns if c not in data_df.columns]
+        if missing_cols:
+            raise ValueError(f'taxa_columns 中包含不存在的列：{missing_cols}')
+        denom_cols = list(taxa_columns)
+    else:
+        numeric_cols = data_df.select_dtypes(include=[np.number]).columns.tolist()
+        denom_cols = [c for c in numeric_cols if c not in metadata_cols]
+
+    if count_sum is not None:
+        if isinstance(count_sum, str):
+            if count_sum not in data_df.columns:
+                raise ValueError(f'count_sum 列不存在：{count_sum}')
+            total = pd.to_numeric(data_df[count_sum], errors='coerce').astype(float)
+        else:
+            total_arr = as_float_array(count_sum, 'count_sum', ndim=1)
+            if len(total_arr) != len(data_df):
+                raise ValueError('count_sum 长度必须与 data_df 行数一致。')
+            total = pd.Series(total_arr, index=data_df.index, dtype=float)
+    else:
+        if not denom_cols:
+            raise ValueError('未找到可用于计算分母的数值分类群列，请显式指定 taxa_columns 或 count_sum。')
+        total = data_df[denom_cols].sum(axis=1, min_count=1).astype(float)
+
     sensitive_present = [t for t in sensitive if t in data_df.columns]
     tolerant_present = [t for t in tolerant if t in data_df.columns]
 
-    sensitive_sum = data_df[sensitive_present].sum(axis=1) if sensitive_present else 0
-    tolerant_sum = data_df[tolerant_present].sum(axis=1) if tolerant_present else 0
-    total = data_df.sum(axis=1)
+    # 未出现在表中的分类群组保持 NaN，不静默假设为真零
+    sensitive_sum = (
+        data_df[sensitive_present].sum(axis=1, min_count=1).astype(float)
+        if sensitive_present
+        else pd.Series(np.nan, index=data_df.index, dtype=float)
+    )
+    tolerant_sum = (
+        data_df[tolerant_present].sum(axis=1, min_count=1).astype(float)
+        if tolerant_present
+        else pd.Series(np.nan, index=data_df.index, dtype=float)
+    )
+    denom = total.where(total > 0, np.nan)
 
-    sensitive_ratio = sensitive_sum / total.replace(0, np.nan)
-    tolerant_ratio = tolerant_sum / total.replace(0, np.nan)
+    sensitive_ratio = sensitive_sum / denom
+    tolerant_ratio = tolerant_sum / denom
     # 偏倚指数 = 耐受/敏感，值越大偏倚越严重
-    bias_index = tolerant_ratio / sensitive_ratio.replace(0, np.nan)
+    bias_index = tolerant_ratio / sensitive_ratio.where(sensitive_ratio > 0, np.nan)
 
     return {
         'sensitive_ratio': sensitive_ratio,
         'tolerant_ratio': tolerant_ratio,
         'bias_index': bias_index,
         'preset': preset_key,
+        'sensitive_present': sensitive_present,
+        'tolerant_present': tolerant_present,
+        'denominator_columns': denom_cols if count_sum is None else None,
         'note': note + '须在结果解读时纳入考虑，可作为敏感性检验之一。',
     }
 

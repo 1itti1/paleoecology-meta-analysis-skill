@@ -595,6 +595,33 @@ def _correlation_matrix(
     return matrix
 
 
+def _prepare_noise_plan(
+    records: Sequence[Mapping],
+    correlation_matrix: np.ndarray,
+    correlation_proxy_ids: Sequence[str],
+) -> Dict:
+    """Precompute per-site proxy index mappings and diagonal check for noise draws."""
+    is_diagonal = bool(np.allclose(correlation_matrix, np.eye(len(correlation_proxy_ids)), atol=1e-12))
+    by_site = defaultdict(list)
+    positions = {proxy_id: i for i, proxy_id in enumerate(correlation_proxy_ids)}
+    for index, record in enumerate(records):
+        by_site[record["site_id"]].append(index)
+    site_entries = []
+    for site_id, indices in by_site.items():
+        proxy_ids = [records[index]["proxy_id"] for index in indices]
+        try:
+            proxy_positions = [positions[proxy_id] for proxy_id in proxy_ids]
+        except KeyError as exc:  # pragma: no cover - guarded by preparation
+            raise ValueError(f"Unknown proxy in measurement correlation: {exc.args[0]}") from exc
+        site_corr = correlation_matrix[np.ix_(proxy_positions, proxy_positions)]
+        site_entries.append((site_id, indices, site_corr))
+    return {
+        "is_diagonal": is_diagonal,
+        "site_entries": site_entries,
+        "factor_cache": {},
+    }
+
+
 def _apply_measurement_noise(
     curves: np.ndarray,
     error_curves: np.ndarray,
@@ -602,39 +629,53 @@ def _apply_measurement_noise(
     correlation_matrix: np.ndarray,
     correlation_proxy_ids: Sequence[str],
     rng: np.random.Generator,
+    noise_plan: Optional[Dict] = None,
 ) -> np.ndarray:
     noisy = curves.copy()
-    by_site = defaultdict(list)
-    positions = {proxy_id: i for i, proxy_id in enumerate(correlation_proxy_ids)}
-    for index, record in enumerate(records):
-        by_site[record["site_id"]].append(index)
+    if noise_plan is None:
+        noise_plan = _prepare_noise_plan(records, correlation_matrix, correlation_proxy_ids)
+    if noise_plan["is_diagonal"]:
+        mask = np.isfinite(noisy) & np.isfinite(error_curves) & (error_curves > 0)
+        if np.any(mask):
+            noisy[mask] += rng.normal(0.0, error_curves[mask])
+        return noisy
 
-    for indices in by_site.values():
-        proxy_ids = [records[index]["proxy_id"] for index in indices]
-        try:
-            proxy_positions = [positions[proxy_id] for proxy_id in proxy_ids]
-        except KeyError as exc:  # pragma: no cover - guarded by preparation
-            raise ValueError(f"Unknown proxy in measurement correlation: {exc.args[0]}") from exc
-        correlation = correlation_matrix[np.ix_(proxy_positions, proxy_positions)]
+    factor_cache = noise_plan["factor_cache"]
+    for site_id, indices, correlation in noise_plan["site_entries"]:
+        if len(indices) == 1:
+            idx = indices[0]
+            mask = np.isfinite(noisy[idx]) & np.isfinite(error_curves[idx]) & (error_curves[idx] > 0)
+            if np.any(mask):
+                noisy[idx, mask] += rng.normal(0.0, error_curves[idx, mask])
+            continue
         for time_index in range(curves.shape[1]):
-            active = [
+            active = tuple(
                 position
                 for position, index in enumerate(indices)
                 if np.isfinite(noisy[index, time_index])
                 and np.isfinite(error_curves[index, time_index])
                 and error_curves[index, time_index] > 0
-            ]
+            )
             if not active:
                 continue
+            if len(active) == 1:
+                idx = indices[active[0]]
+                noisy[idx, time_index] += float(rng.normal(0.0, error_curves[idx, time_index]))
+                continue
+            cache_key = (site_id, active)
+            factor = factor_cache.get(cache_key)
+            if factor is None:
+                corr = correlation[np.ix_(active, active)]
+                eigvals, eigvecs = np.linalg.eigh(corr)
+                if np.min(eigvals) < -1e-8:
+                    raise ValueError("measurement_correlation submatrix must be positive semi-definite.")
+                factor = eigvecs * np.sqrt(np.maximum(eigvals, 0.0))
+                factor_cache[cache_key] = factor
             errors = np.asarray(
                 [error_curves[indices[position], time_index] for position in active],
                 dtype=float,
             )
-            corr = correlation[np.ix_(active, active)]
-            covariance = corr * np.outer(errors, errors)
-            draws = rng.multivariate_normal(
-                np.zeros(len(active)), covariance, check_valid="raise"
-            )
+            draws = (factor @ rng.standard_normal(len(active))) * errors
             for draw, position in zip(draws, active):
                 noisy[indices[position], time_index] += draw
     return noisy
@@ -645,6 +686,7 @@ def _aligned_curves(
     time_grid: np.ndarray,
     *,
     age_member_indices: Optional[Mapping[str, int]] = None,
+    max_gap: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     curves = np.full((len(records), len(time_grid)), np.nan, dtype=float)
     error_curves = np.full_like(curves, np.nan)
@@ -658,6 +700,7 @@ def _aligned_curves(
             record["standardized_values"],
             time_grid,
             name=record["record_id"],
+            max_gap=max_gap,
         )
         if np.any(record["measurement_error"] > 0):
             error_curves[index] = interpolate_no_extrapolation(
@@ -665,6 +708,7 @@ def _aligned_curves(
                 record["measurement_error"],
                 time_grid,
                 name=f"{record['record_id']}.measurement_error",
+                max_gap=max_gap,
             )
         else:
             error_curves[index] = 0.0
@@ -678,13 +722,12 @@ def _group_indices(records: Sequence[Mapping]) -> Dict[str, List[int]]:
     return dict(groups)
 
 
-def _site_composites(
-    curves: np.ndarray,
+def _prepare_site_structure(
     records: Sequence[Mapping],
     weighting: str,
-) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+) -> Tuple[List[Tuple[str, List[int], np.ndarray]], np.ndarray, List[str]]:
     groups = _group_indices(records)
-    site_curves = []
+    site_groups: List[Tuple[str, List[int], np.ndarray]] = []
     site_weights = []
     site_ids = []
     for site_id, indices in groups.items():
@@ -693,17 +736,34 @@ def _site_composites(
         )
         if not np.any(proxy_weights > 0):
             raise ValueError(f"Site {site_id!r} has no positive proxy weight.")
-        site_curves.append(weighted_nanmean(curves[indices], proxy_weights))
         declared = {float(records[index]["site_weight"]) for index in indices}
         if len(declared) != 1:
             raise ValueError(
                 f"All proxy records from site {site_id!r} must share site_weight."
             )
+        site_groups.append((site_id, indices, proxy_weights))
         site_weights.append(next(iter(declared)))
         site_ids.append(site_id)
     site_weights_array = np.asarray(site_weights, dtype=float)
     if np.any(site_weights_array < 0) or not np.any(site_weights_array > 0):
         raise ValueError("At least one site_weight must be positive.")
+    return site_groups, site_weights_array, site_ids
+
+
+def _site_composites(
+    curves: np.ndarray,
+    records: Sequence[Mapping],
+    weighting: str,
+    *,
+    site_structure: Optional[Tuple[List[Tuple[str, List[int], np.ndarray]], np.ndarray, List[str]]] = None,
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    if site_structure is None:
+        site_structure = _prepare_site_structure(records, weighting)
+    site_groups, site_weights_array, site_ids = site_structure
+    site_curves = [
+        weighted_nanmean(curves[indices], proxy_weights)
+        for _, indices, proxy_weights in site_groups
+    ]
     return np.asarray(site_curves), site_weights_array, site_ids
 
 
@@ -798,6 +858,7 @@ def multi_proxy_synthesis(
     propagate_age: bool = True,
     propagate_measurement: bool = True,
     random_state: Optional[Union[int, np.random.Generator]] = None,
+    max_gap: Optional[float] = None,
 ) -> Dict:
     """Synthesize multiple proxy types without double-counting sites.
 
@@ -845,6 +906,16 @@ def multi_proxy_synthesis(
             "more than one proxy_id is supplied."
         )
     correlation_matrix = _correlation_matrix(all_proxy_ids, measurement_correlation)
+    site_structure = _prepare_site_structure(records, weighting)
+    noise_plan = _prepare_noise_plan(records, correlation_matrix, all_proxy_ids)
+    eligible = np.flatnonzero(site_structure[1] > 0)
+
+    warning_messages = []
+    if bootstrap_sites and len(eligible) < 3:
+        warning_messages.append(
+            f"bootstrap_sites=True with only {len(eligible)} eligible site(s); "
+            "site-cluster bootstrap intervals are coarse or degenerate with fewer than 3 independent sites."
+        )
 
     has_age_uncertainty = propagate_age and any(
         record["age_ensembles"] is not None for record in records
@@ -870,24 +941,34 @@ def multi_proxy_synthesis(
                 for record_id, rows in group["row_indices"].items():
                     chronology_member_indices[record_id] = rows[selected]
 
+    base_curves = None
+    base_error_curves = None
+    if not has_age_uncertainty:
+        base_curves, base_error_curves = _aligned_curves(records, grid, max_gap=max_gap)
+
     ensembles = []
     for member_index in range(run_members):
-        curves, error_curves = _aligned_curves(
-            records,
-            grid,
-            age_member_indices={
-                record_id: int(rows[member_index])
-                for record_id, rows in chronology_member_indices.items()
-            },
+        if has_age_uncertainty:
+            curves, error_curves = _aligned_curves(
+                records,
+                grid,
+                age_member_indices={
+                    record_id: int(rows[member_index])
+                    for record_id, rows in chronology_member_indices.items()
+                },
+                max_gap=max_gap,
+            )
+        else:
+            curves, error_curves = base_curves, base_error_curves
+        if has_measurement_uncertainty:
+            curves = _apply_measurement_noise(
+                curves, error_curves, records, correlation_matrix, all_proxy_ids, rng,
+                noise_plan=noise_plan,
+            )
+        site_curves, site_weights, _ = _site_composites(
+            curves, records, weighting, site_structure=site_structure
         )
-        if not propagate_measurement:
-            error_curves = np.zeros_like(error_curves)
-        curves = _apply_measurement_noise(
-            curves, error_curves, records, correlation_matrix, all_proxy_ids, rng
-        )
-        site_curves, site_weights, _ = _site_composites(curves, records, weighting)
         if bootstrap_sites:
-            eligible = np.flatnonzero(site_weights > 0)
             selected = eligible[rng.integers(0, len(eligible), size=len(eligible))]
             regional = weighted_nanmean(site_curves[selected], site_weights[selected])
         else:
@@ -897,7 +978,7 @@ def multi_proxy_synthesis(
 
     # Build deterministic proxy-level curves for diagnostics.  These are not
     # additional independent evidence; they show coverage and disagreement.
-    diagnostic_curves, _ = _aligned_curves(records, grid)
+    diagnostic_curves = base_curves if base_curves is not None else _aligned_curves(records, grid, max_gap=max_gap)[0]
     by_proxy = defaultdict(list)
     by_proxy_weights = defaultdict(list)
     for index, record in enumerate(records):
@@ -1009,6 +1090,8 @@ def multi_proxy_synthesis(
         "random_state": random_state if isinstance(random_state, int) else None,
         "raw_values_preserved": True,
         "extrapolation": "nan",
+        "max_gap": max_gap,
+        "warnings": warning_messages,
     }
 
 

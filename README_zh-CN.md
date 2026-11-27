@@ -5,16 +5,44 @@
 化石、炭屑、生物标志物、同位素和其他地层代理均可使用统一数据契约，
 同时保留各自的生态学和年代学假设。
 
-> 开发版本：2.3.0。本项目是可复现的分析起点，不替代档案专属年代模型、
+> 版本：2.4.0。本项目是可复现的分析起点，不替代档案专属年代模型、
 > 代理生态学判断或专家审查。
 
-本次工作版本新增了借鉴 EasyMeta 的分析契约与数值修正，尚未发布新版本。
-EasyMeta 无需另外安装；本 skill 已包含所需的精简路由和来源记录实现。
+## 2.4 版主要改进
 
-## 推荐用法：先声明分析目标，再运行
+- **跨工作区打包与端到端 CLI**：新增 `pyproject.toml`（安装后提供 `paleo-meta` 命令）、
+  `scripts/cli.py`（`check-env` / `validate-plan` / `run`）、`scripts/io_adapters.py`
+  表格读写与导出层、`assets/examples/` 合成示例 CSV 以及 GitHub Actions CI。
+- **数值与统计健壮性加固**：
+  - 修复 `harmonize_names()` 合并同义分类群列时的数据覆写/崩溃问题，并启用 `min_count=1` 保留全缺失行；
+  - 修复 `check_normality_bootstrap()` 将未过滤 `NaN` 的原始数组传入正态性检验的问题；
+  - 扩展 `provenance._canonical()` 支持 `DataFrame`/`Series`/`Index`/`np.random.Generator`，并将代码指纹改为仓库相对路径；
+  - 对齐 `analysis_contracts.py` 与 `multi_proxy.py` 的 `identity`/`raw` 尺度校验，拒绝无效的 `polynomial + sma` 校准组合；
+  - 在 `calibrate_continuous_proxy()` 中显式区分训练集表观误差（`rmse_apparent`）与样本外预测误差；
+  - 修复 `proxy_comparison()` 的方差数值抵消问题，接入 `ages` 排序并支持块重抽；
+  - 修复 `multi_method_cross_validation()` 边缘 `NaN` 导致相关性为 `NaN` 的问题；为插值增加防跨沉积间断的 `max_gap` 参数；优化 `multi_proxy_synthesis()` 误差传播性能并增加少站点 bootstrap 警告；加固 `r_bridge.py`（独立临时 JSON 文件隔离 `.Rprofile` 输出，补齐 `meta_regression`/`forest_plot`/`funnel_plot` 输入与独立性守卫）。
 
-推荐入口为 `run_analysis()`：先声明要估计什么、采用什么尺度、独立重复单位
-是什么以及依赖来自哪里。在仓库根目录安装 `requirements.txt` 后，可以直接
+## 推荐用法：跨目录 CLI 或 Python 入口
+
+推荐一次可编辑安装（之后在任意研究目录均可运行 `paleo-meta` 或 `import scripts`）：
+
+```bash
+python -m pip install -e .
+```
+
+也可在任意工作目录直接通过 skill 路径调用内置 CLI：
+
+```bash
+python <skill_dir>/scripts/cli.py check-env
+python <skill_dir>/scripts/cli.py run \
+  --plan <skill_dir>/assets/analysis_plan.json \
+  --data <skill_dir>/assets/examples/synthetic_multi_proxy.csv \
+  --grid-start 0 --grid-end 200 --grid-step 50 \
+  --n-members 200 --seed 42 --lopo --output ./demo_out
+```
+
+Python 入口仍为 `run_analysis()`：先声明要估计什么、采用什么尺度、独立重复单位
+是什么以及依赖来自哪里。在仓库根目录（或执行 `pip install -e .` 后），可以直接
 运行下面的完整合成数据示例：
 
 ```python
@@ -279,7 +307,9 @@ print(loo["by_excluded_proxy"])
 
 | 模块 | 功能 |
 |---|---|
-| `scripts/preprocessing.py` | 年龄集合读取、扰动敏感性、标准化、安全插值、命名和保存偏倚记录 |
+| `scripts/cli.py` | 跨目录端到端 CLI（`check-env` / `validate-plan` / `run`）及 `paleo-meta` 入口 |
+| `scripts/io_adapters.py` | CSV/TSV/Excel/JSON 表格严格读取器与 CSV + manifest 导出器 |
+| `scripts/preprocessing.py` | 年龄集合读取、扰动敏感性、标准化、安全插值（含 `max_gap`）、命名和保存偏倚记录 |
 | `scripts/analysis_contracts.py` | 可执行路由、原始/分析阶段效应校验、独立簇检查和分析分发 |
 | `scripts/provenance.py` | 输入、参数、代码、来源文件和输出指纹；软件版本 |
 | `scripts/synthesis.py` | SCC、DCC、CPS、PAI、描述性 GAM/LOESS 和蒙特卡洛集合 |

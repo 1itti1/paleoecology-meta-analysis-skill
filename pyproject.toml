@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paleoecology-meta-analysis"
+version = "2.4.0"
+description = "Reusable, validation-aware workflows for multi-site paleoecology and paleoclimate proxy synthesis and meta-analysis."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.21",
+    "pandas>=1.3",
+    "scipy>=1.7",
+    "statsmodels>=0.14",
+]
+
+[project.optional-dependencies]
+gam = ["pygam>=0.8"]
+cv = ["scikit-learn>=1.0"]
+spatial = ["libpysal>=4.6", "esda>=2.4"]
+excel = ["openpyxl>=3.0"]
+all = [
+    "pygam>=0.8",
+    "scikit-learn>=1.0",
+    "libpysal>=4.6",
+    "esda>=2.4",
+    "openpyxl>=3.0",
+]
+
+[project.scripts]
+paleo-meta = "scripts.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scripts*"]

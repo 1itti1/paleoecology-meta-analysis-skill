@@ -195,7 +195,8 @@ def scenario1_proxy_validation(
         cv = cross_validate_calibration(calibration_x, calibration_y)
         calibration = {
             'slope': calib['slope'], 'intercept': calib['intercept'], 'r2': calib['r2'],
-            'rmsep_calibration': calib['rmsep'], 'cv_rmsep': cv['rmsep'], 'cv_r2': cv['r2'],
+            'rmse_apparent': calib['rmse_apparent'], 'rmsep_calibration': calib['rmsep'],
+            'cv_rmsep': cv['rmsep'], 'cv_r2': cv['r2'],
         }
     # Numeric positivity does not establish that a variable has a meaningful
     # ratio scale. Prediction bias in the observed unit is the default target.
@@ -243,6 +244,7 @@ def scenario2_multi_site_synthesis(
     baseline_std: float = 1.0,
     random_state: Optional[Union[int, np.random.Generator]] = None,
     bootstrap_sites: bool = False,
+    max_gap: Optional[float] = None,
 ) -> Dict:
     """场景二：多站点变化综合（分类群+连续值双通道）。
 
@@ -345,7 +347,9 @@ def scenario2_multi_site_synthesis(
         for index, record in enumerate(prepared):
             age_values = record['ages'] if record['pool'] is None else record['pool'][selected[index]]
             values = record['values'] + rng.normal(0, record['errors'])
-            curves.append(interpolate_no_extrapolation(age_values, values, grid, name=site_names[index]))
+            curves.append(
+                interpolate_no_extrapolation(age_values, values, grid, name=site_names[index], max_gap=max_gap)
+            )
         stacked = np.asarray(curves)
         weights = site_weights
         if bootstrap_sites:
@@ -370,7 +374,7 @@ def scenario2_multi_site_synthesis(
     band = finite_uncertainty_band(members) if len(members) > 1 else None
     composite = band['median'] if band is not None else members[0]
     effective_site_count = np.sum(
-        np.isfinite(np.vstack([interpolate_no_extrapolation(record['ages'], record['values'], grid)
+        np.isfinite(np.vstack([interpolate_no_extrapolation(record['ages'], record['values'], grid, max_gap=max_gap)
                                for record in prepared])) & (site_weights[:, None] > 0), axis=0
     )
     return {
@@ -386,6 +390,7 @@ def scenario2_multi_site_synthesis(
         'uncertainty_layers': layers,
         'random_state': random_state if isinstance(random_state, int) else None,
         'spatial_adjustment': 'none; clusters are descriptive metadata',
+        'max_gap': max_gap,
     }
 
 

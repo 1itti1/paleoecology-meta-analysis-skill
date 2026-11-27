@@ -1,0 +1,5 @@
+study_id,report_id,effect_id,source,target,measure,unit,data_stage,analysis_scale,yi,vi,sei
+study_1,rep_1,eff_1,synthetic table 1,temperature,MD,degC,analysis_effect,identity,0.20,0.0100,0.10
+study_2,rep_2,eff_2,synthetic table 2,temperature,MD,degC,analysis_effect,identity,0.35,0.0225,0.15
+study_3,rep_3,eff_3,synthetic table 3,temperature,MD,degC,analysis_effect,identity,0.15,0.0144,0.12
+study_4,rep_4,eff_4,synthetic table 4,temperature,MD,degC,analysis_effect,identity,0.40,0.0196,0.14

@@ -420,20 +420,27 @@ def loocv(
     Dict
         {'predictions': np.ndarray, 'residuals': np.ndarray, 'rmsep': float, 'r2': float}
     """
-    n = len(y)
-    predictions = np.zeros(n)
+    X_arr = as_float_array(X, 'X', ndim=None, allow_nan=False)
+    y_arr = as_float_array(y, 'y', ndim=1, allow_nan=False, min_size=3)
+    if X_arr.ndim not in {1, 2}:
+        raise ValueError('X 必须是一维或二维数组。')
+    if X_arr.shape[0] != len(y_arr):
+        raise ValueError('X 与 y 的样本数量必须一致。')
+    n = len(y_arr)
+    predictions = np.zeros(n, dtype=float)
 
     for i in range(n):
         mask = np.ones(n, dtype=bool)
         mask[i] = False
-        model = calibration_func(X[mask], y[mask])
-        predictions[i] = model.predict(X[~mask])[0] if hasattr(model, 'predict') else model(X[~mask])[0]
+        model = calibration_func(X_arr[mask], y_arr[mask])
+        pred = model.predict(X_arr[~mask]) if hasattr(model, 'predict') else model(X_arr[~mask])
+        predictions[i] = float(np.asarray(pred).ravel()[0])
 
-    residuals = y - predictions
-    rmsep_val = np.sqrt(np.mean(residuals ** 2))
-    ss_res = np.sum(residuals ** 2)
-    ss_tot = np.sum((y - np.mean(y)) ** 2)
-    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    residuals = y_arr - predictions
+    rmsep_val = float(np.sqrt(np.mean(residuals ** 2)))
+    ss_res = float(np.sum(residuals ** 2))
+    ss_tot = float(np.sum((y_arr - np.mean(y_arr)) ** 2))
+    r2 = float(1 - ss_res / ss_tot) if ss_tot > 0 else np.nan
 
     return {
         'predictions': predictions,
@@ -446,12 +453,15 @@ def loocv(
 def quasi_experiment_effect_size(
     before_values: np.ndarray,
     after_values: np.ndarray,
+    *,
+    effect_type: str = 'mean_difference',
 ) -> Dict:
     """准实验设计效应量计算 + 标注。
 
-    场景三专用：对已识别为显著的变化，计算 log response ratio 量化变化幅度。
+    场景三专用：对事件前后窗口计算显式声明的关联幅度。
     须明确标注为准实验设计 (before-after, 非随机对照)，效应量解释为
-    "关联强度" 而非 "因果效应"。
+    "关联强度" 而非 "因果效应"。默认报告观测单位下的均值差，不再仅因
+    数值为正就自动选用比值效应 ``lnrr``。
 
     残余混杂变量（如气候变化、人口迁移）可能贡献了观测到的变化。
 
@@ -461,34 +471,60 @@ def quasi_experiment_effect_size(
         事件前子时段指标值 (n,)。
     after_values : np.ndarray
         事件后子时段指标值 (n,)。
+    effect_type : {'mean_difference', 'lnrr', 'hedges_d'}, optional
+        显式指定效应量目标，默认 ``'mean_difference'``。
 
     Returns
     -------
     Dict
-        {'effect_size': float, 'design': str, 'interpretation': str, 'note': str}
+        {'effect_size': float, 'effect_type': str, 'design': str,
+         'interpretation': str, 'note': str}
     """
-    mean_before = np.mean(before_values)
-    mean_after = np.mean(after_values)
+    before = as_float_array(before_values, 'before_values', ndim=1, allow_nan=False, min_size=2)
+    after = as_float_array(after_values, 'after_values', ndim=1, allow_nan=False, min_size=2)
+    if effect_type not in {'mean_difference', 'lnrr', 'hedges_d'}:
+        raise ValueError("effect_type 须为 'mean_difference'、'lnrr' 或 'hedges_d'。")
 
-    if mean_before <= 0 or mean_after <= 0:
-        # 含零值时改用 Hedges' d
-        d_result = hedges_d(after_values, before_values)
-        return {
-            'effect_size': d_result['d'],
-            'effect_type': 'hedges_d',
-            'design': 'quasi-experimental (before-after, non-randomized)',
-            'interpretation': '关联强度（非因果效应）',
-            'note': '准实验设计，效应量解释为关联强度而非因果效应。'
-                    '残余混杂变量可能贡献了观测到的变化。',
-        }
-
-    lnrr = np.log(mean_after / mean_before)
-
-    return {
-        'effect_size': lnrr,
-        'effect_type': 'log_response_ratio',
+    mean_before = float(np.mean(before))
+    mean_after = float(np.mean(after))
+    base_meta = {
+        'n_before': int(len(before)),
+        'n_after': int(len(after)),
+        'before_mean': mean_before,
+        'after_mean': mean_after,
         'design': 'quasi-experimental (before-after, non-randomized)',
         'interpretation': '关联强度（非因果效应）',
         'note': '准实验设计，效应量解释为关联强度而非因果效应。'
-                '残余混杂变量可能贡献了观测到的变化。',
+                '残余混杂变量与时间自相关可能贡献了观测到的变化。',
+    }
+
+    if effect_type == 'mean_difference':
+        return {
+            'effect_size': float(mean_after - mean_before),
+            'effect_type': 'mean_difference',
+            'estimand': 'mean(after) - mean(before)',
+            **base_meta,
+        }
+
+    if effect_type == 'hedges_d':
+        d_result = hedges_d(after, before, design='independent')
+        return {
+            'effect_size': float(d_result['d']),
+            'effect_type': 'hedges_d',
+            'estimand': d_result['estimand'],
+            'warning': 'Hedges\' g 的大样本方差假设独立组样本，时间序列请另用块重抽或时间序列模型。',
+            **base_meta,
+        }
+
+    if mean_before <= 0 or mean_after <= 0:
+        raise ValueError(
+            "effect_type='lnrr' 要求前后窗口均值均为正且变量具有有意义的比值尺度；"
+            "不自动降级为其他效应量，请显式改选 mean_difference 或 hedges_d。"
+        )
+
+    return {
+        'effect_size': float(np.log(mean_after / mean_before)),
+        'effect_type': 'log_response_ratio',
+        'estimand': 'log(mean(after)/mean(before))',
+        **base_meta,
     }

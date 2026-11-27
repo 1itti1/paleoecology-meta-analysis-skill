@@ -17,9 +17,23 @@ from scipy import stats
 from scipy.stats import bootstrap
 
 try:
-    from ._utils import as_float_array, get_rng, normalize_weights
+    from ._utils import (
+        as_float_array,
+        draw_chronology_indices,
+        finite_uncertainty_band,
+        get_rng,
+        normalize_weights,
+        validate_age_ensembles,
+    )
 except ImportError:  # pragma: no cover - supports direct script imports
-    from _utils import as_float_array, get_rng, normalize_weights
+    from _utils import (
+        as_float_array,
+        draw_chronology_indices,
+        finite_uncertainty_band,
+        get_rng,
+        normalize_weights,
+        validate_age_ensembles,
+    )
 
 
 def check_normality_bootstrap(
@@ -55,10 +69,10 @@ def check_normality_bootstrap(
             'recommendation': '样本量 n<3，无法检验正态性',
         }
 
-    # Shapiro-Wilk 检验（n<=5000 时有效）
+    # Shapiro-Wilk 检验（n<=5000 时有效）；使用已剔除 NaN 的有限值 values
     if n <= 5000:
-        stat, p = stats.shapiro(data)
-        is_normal = p > alpha
+        stat, p = stats.shapiro(values)
+        is_normal = bool(p > alpha)
         if is_normal:
             recommendation = '该诊断未发现明显偏离；Bootstrap 是否合适仍取决于依赖结构和统计量。'
         elif n > 30:
@@ -67,8 +81,8 @@ def check_normality_bootstrap(
             recommendation = '样本量较小且偏离正态；增加重采样次数不能替代合适的统计模型。'
     else:
         # 大样本用 D'Agostino-Pearson 检验
-        stat, p = stats.normaltest(data)
-        is_normal = p > alpha
+        stat, p = stats.normaltest(values)
+        is_normal = bool(p > alpha)
         recommendation = '大样本使用 D\'Agostino-Pearson 诊断；重点检查依赖结构和异常值。'
 
     return {
@@ -535,25 +549,30 @@ def propagate_three_layer_uncertainty(
     composite_func: Callable,
     n_members: int = 500,
     random_state: Optional[Union[int, np.random.Generator]] = None,
+    chronology_groups: Optional[List[str]] = None,
 ) -> Dict:
     """第七章 7.2 三层不确定性传播：年龄+校准+采样联合传播。
 
-    - 年龄不确定性：从外部年代模型后验整体采样完整年龄-深度曲线（保持地层单调性）
+    - 年龄不确定性：从外部年代模型后验随机整体采样完整年龄-深度曲线（保持地层单调性）；
+      支持 2D 共享集合 ``(n_ensemble, n_depths)`` 或 3D 逐站点集合
+      ``(n_sites, n_ensemble, n_depths)``（逐站点重抽时同步重抽各站点对应年表）。
     - 校准不确定性：代理-气候校准残差作为独立正态噪声，标准差来自 RMSEP
-    - 采样不确定性：Bootstrap 重采样自然传播
+    - 采样不确定性：站点级 Bootstrap 重采样自然传播
 
     Parameters
     ----------
     age_ensembles : np.ndarray
-        年龄集合 (n_ensemble, n_depths)。
+        年龄集合 (n_ensemble, n_depths) 或逐站点 (n_sites, n_ensemble, n_depths)。
     calibration_errors : np.ndarray
         各点位校准误差 (n_sites,)，来自 RMSEP 或 CV-RMSE。
     sample_data : np.ndarray
         各点位代理值 (n_sites, n_depths)。
     composite_func : callable
-        合成函数。
+        合成函数，接受 (ages, boot_data) 返回合成结果。
     n_members : int, optional
         集合成员数，默认 500 (Kaufman 2020)。
+    chronology_groups : list, optional
+        逐站点 3D 年龄集合时，显式声明共享年表组；默认各站点独立抽取。
 
     Returns
     -------
@@ -562,22 +581,32 @@ def propagate_three_layer_uncertainty(
          'uncertainty_band': dict, 'n_members': int, 'layers': list}
     """
     sample_data = as_float_array(sample_data, 'sample_data', ndim=2)
-    age_ensembles = as_float_array(age_ensembles, 'age_ensembles', ndim=2, allow_nan=False)
+    age_arr = as_float_array(age_ensembles, 'age_ensembles', ndim=None, allow_nan=False)
     calibration_errors = as_float_array(calibration_errors, 'calibration_errors', ndim=1, allow_nan=False)
-    if age_ensembles.shape[1] != sample_data.shape[1]:
-        raise ValueError('age_ensembles 与 sample_data 的样本维度必须一致。')
-    if len(calibration_errors) != sample_data.shape[0] or np.any(calibration_errors < 0):
+    n_sites, n_depths = sample_data.shape
+    if age_arr.ndim == 2:
+        age_arr = validate_age_ensembles(age_arr, n_depths)
+    elif age_arr.ndim == 3:
+        if age_arr.shape[0] != n_sites or age_arr.shape[2] != n_depths:
+            raise ValueError('逐站点 age_ensembles 必须为 (n_sites, n_ensemble, n_depths)。')
+        for s in range(n_sites):
+            validate_age_ensembles(age_arr[s], n_depths, name=f'age_ensembles[{s}]')
+    else:
+        raise ValueError('age_ensembles 必须为 2D (members, depths) 或 3D (sites, members, depths)。')
+    if len(calibration_errors) != n_sites or np.any(calibration_errors < 0):
         raise ValueError('calibration_errors 必须按站点提供且非负。')
-    if n_members < 2:
-        raise ValueError('n_members 至少为 2。')
-    n_sites = sample_data.shape[0]
-    n_ensemble_pool = age_ensembles.shape[0]
+    if isinstance(n_members, (bool, np.bool_)) or not isinstance(n_members, (int, np.integer)) or n_members < 2:
+        raise ValueError('n_members 至少为 2 的整数。')
     rng = get_rng(random_state)
     ensembles = []
 
-    for i in range(n_members):
-        # 1. 年龄层：整体采样一个年龄成员（保持地层单调性）
-        ages = age_ensembles[i % n_ensemble_pool]
+    for _ in range(n_members):
+        # 1. 年龄层：从后验集合随机抽取完整单调年龄曲线
+        if age_arr.ndim == 2:
+            ages = age_arr[int(rng.integers(age_arr.shape[0]))]
+        else:
+            selected = draw_chronology_indices(age_arr, rng, chronology_groups)
+            ages = np.asarray([age_arr[s, selected[s]] for s in range(n_sites)])
 
         # 2. 校准层：添加校准残差正态噪声
         calib_noise = rng.normal(
@@ -585,28 +614,40 @@ def propagate_three_layer_uncertainty(
         )
         calibrated = sample_data + calib_noise
 
-        # 3. 采样层：Bootstrap 重采样（对点位重采样）
+        # 3. 采样层：Bootstrap 重采样（对点位重采样，逐站点年表随之绑定）
         boot_indices = rng.choice(n_sites, size=n_sites, replace=True)
         boot_data = calibrated[boot_indices]
+        boot_ages = ages if age_arr.ndim == 2 else ages[boot_indices]
 
         # 执行合成
-        composite = composite_func(ages, boot_data)
+        composite = composite_func(boot_ages, boot_data)
         ensembles.append(composite)
 
-    ensembles = np.array(ensembles)
+    ensembles = np.asarray(ensembles, dtype=float)
+    if ensembles.ndim == 1:
+        ensembles_2d = ensembles[:, np.newaxis]
+        band_2d = finite_uncertainty_band(ensembles_2d)
+        band = {
+            'lower': float(band_2d['lower'][0]),
+            'median': float(band_2d['median'][0]),
+            'upper': float(band_2d['upper'][0]),
+            'percentiles': band_2d['percentiles'],
+            'valid_member_count': int(band_2d['valid_member_count'][0]),
+            'interval_type': band_2d['interval_type'],
+        }
+    else:
+        band = finite_uncertainty_band(ensembles)
 
-    # 提取不确定性带
-    band = {
-        'lower': np.percentile(ensembles, 5, axis=0),
-        'median': np.percentile(ensembles, 50, axis=0),
-        'upper': np.percentile(ensembles, 95, axis=0),
-    }
+    layers = ['age']
+    if np.any(calibration_errors > 0):
+        layers.append('calibration')
+    layers.append('sampling')
 
     return {
         'ensembles': ensembles,
         'uncertainty_band': band,
-        'n_members': n_members,
-        'layers': ['age', 'calibration', 'sampling'],
+        'n_members': int(n_members),
+        'layers': layers,
         'method': 'three-layer Monte Carlo',
         'random_state': random_state if isinstance(random_state, int) else None,
     }

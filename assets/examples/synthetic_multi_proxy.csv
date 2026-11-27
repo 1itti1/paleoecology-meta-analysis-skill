@@ -1,0 +1,19 @@
+site_id,proxy_id,proxy_type,target,direction,age_unit,age,value,measurement_error,unit,source
+core_A,wetness_index,continuous,hydroclimate,positive,cal_year_BP,0,12.0,0.5,index,synthetic demonstration
+core_A,wetness_index,continuous,hydroclimate,positive,cal_year_BP,100,18.0,0.5,index,synthetic demonstration
+core_A,wetness_index,continuous,hydroclimate,positive,cal_year_BP,200,24.0,0.5,index,synthetic demonstration
+core_A,dryness_index,continuous,hydroclimate,negative,cal_year_BP,0,8.0,0.2,index,synthetic demonstration
+core_A,dryness_index,continuous,hydroclimate,negative,cal_year_BP,100,5.0,0.2,index,synthetic demonstration
+core_A,dryness_index,continuous,hydroclimate,negative,cal_year_BP,200,2.0,0.2,index,synthetic demonstration
+core_B,wetness_index,continuous,hydroclimate,positive,cal_year_BP,0,11.0,0.5,index,synthetic demonstration
+core_B,wetness_index,continuous,hydroclimate,positive,cal_year_BP,100,17.0,0.5,index,synthetic demonstration
+core_B,wetness_index,continuous,hydroclimate,positive,cal_year_BP,200,23.0,0.5,index,synthetic demonstration
+core_B,dryness_index,continuous,hydroclimate,negative,cal_year_BP,0,7.0,0.2,index,synthetic demonstration
+core_B,dryness_index,continuous,hydroclimate,negative,cal_year_BP,100,4.0,0.2,index,synthetic demonstration
+core_B,dryness_index,continuous,hydroclimate,negative,cal_year_BP,200,2.0,0.2,index,synthetic demonstration
+core_C,wetness_index,continuous,hydroclimate,positive,cal_year_BP,0,10.0,0.5,index,synthetic demonstration
+core_C,wetness_index,continuous,hydroclimate,positive,cal_year_BP,100,16.5,0.5,index,synthetic demonstration
+core_C,wetness_index,continuous,hydroclimate,positive,cal_year_BP,200,22.0,0.5,index,synthetic demonstration
+core_C,dryness_index,continuous,hydroclimate,negative,cal_year_BP,0,8.5,0.2,index,synthetic demonstration
+core_C,dryness_index,continuous,hydroclimate,negative,cal_year_BP,100,5.2,0.2,index,synthetic demonstration
+core_C,dryness_index,continuous,hydroclimate,negative,cal_year_BP,200,2.4,0.2,index,synthetic demonstration

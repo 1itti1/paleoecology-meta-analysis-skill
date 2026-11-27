@@ -142,7 +142,7 @@ def check_r_environment() -> Dict:
     except Exception:
         r_version = 'unknown'
 
-    # 检查包
+    # 检查包（通过临时 JSON 文件传递输出，避免 ~/.Rprofile 等启动信息污染 stdout）
     check_script = '''
     pkgs <- c("metafor", "meta", "compute.es", "metasens")
     result <- list()
@@ -151,28 +151,8 @@ def check_r_environment() -> Dict:
     }
     cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null"))
     '''
-
-    # 写临时脚本
-    with tempfile.NamedTemporaryFile(
-        mode='w', suffix='.R', delete=False, encoding='utf-8'
-    ) as f:
-        f.write('if (!requireNamespace("jsonlite", quietly=TRUE)) {\n')
-        f.write('  cat(\'{"metafor":"check_failed"}\')\n')
-        f.write('  quit(status=0)\n')
-        f.write('}\n')
-        f.write(check_script)
-        script_path = f.name
-
-    try:
-        result = subprocess.run(
-            [rscript, script_path],
-            capture_output=True, text=True, timeout=30,
-        )
-        packages = json.loads(result.stdout.strip()) if result.stdout.strip() else {}
-    except (json.JSONDecodeError, subprocess.TimeoutExpired):
-        packages = {}
-    finally:
-        os.unlink(script_path)
+    check_run = _run_r_script(check_script, rscript_path=rscript, timeout=30)
+    packages = check_run['result'] if check_run['success'] and isinstance(check_run['result'], dict) else {}
 
     return {
         'r_available': True,
@@ -194,10 +174,13 @@ def _run_r_script(
 ) -> Dict:
     """执行 R 脚本并返回 JSON 结果。
 
+    使用临时输出文件隔离 R 侧 JSON 载荷，防止用户 ``.Rprofile`` 或包加载提示
+    污染 stdout 导致 ``JSONDecodeError`` 与静默回退。
+
     Parameters
     ----------
     r_code : str
-        R 代码字符串。须最终输出 JSON 到 stdout。
+        R 代码字符串。须最终输出 JSON（经 ``cat(...)`` 或 ``write_json(...)``）。
     rscript_path : str, optional
         Rscript 路径。None 时自动查找。
     timeout : int, optional
@@ -221,17 +204,30 @@ def _run_r_script(
             'stderr': '',
         }
 
-    # 包装脚本：确保 jsonlite 可用，捕获错误
+    # 包装脚本：在 .Rprofile 执行完成后通过 capture.output 将载荷写入独立 JSON 文件
     wrapped = f'''
+.args <- commandArgs(trailingOnly=TRUE)
+.out_file <- .args[1]
+.write_payload <- function(text) {{
+  writeLines(text, .out_file, useBytes=TRUE)
+}}
 if (!requireNamespace("jsonlite", quietly=TRUE)) {{
-  cat('{{"success":false,"error":"jsonlite not installed"}}')
+  .write_payload('{{"success":false,"error":"jsonlite not installed"}}')
   quit(status=0)
 }}
 tryCatch({{
-  {r_code}
+  .captured <- capture.output({{
+    {r_code}
+  }})
+  .payload <- paste(.captured, collapse="\\n")
+  if (nzchar(trimws(.payload))) {{
+    .write_payload(.payload)
+  }}
 }}, error=function(e) {{
-  cat(jsonlite::toJSON(list(success=FALSE, error=as.character(e$message)),
-                      auto_unbox=TRUE, digits=NA, na="null", null="null"))
+  .write_payload(jsonlite::toJSON(
+    list(success=FALSE, error=as.character(e$message)),
+    auto_unbox=TRUE, digits=NA, na="null", null="null"
+  ))
   quit(status=0)
 }})
 '''
@@ -242,14 +238,24 @@ tryCatch({{
         f.write(wrapped)
         script_path = f.name
 
+    with tempfile.NamedTemporaryFile(
+        mode='w', suffix='.json', delete=False, encoding='utf-8'
+    ) as out_f:
+        output_path = out_f.name
+
     try:
         result = subprocess.run(
-            [rscript_path, script_path],
+            [rscript_path, '--no-restore', '--no-save', script_path, output_path],
             capture_output=True, text=True, timeout=timeout,
             encoding='utf-8',
         )
 
-        output = result.stdout.strip()
+        output = ''
+        if os.path.isfile(output_path):
+            with open(output_path, 'r', encoding='utf-8') as out_stream:
+                output = out_stream.read().strip()
+        if not output:
+            output = result.stdout.strip()
         if not output:
             return {
                 'success': False,
@@ -264,7 +270,7 @@ tryCatch({{
             'success': parsed.get('success', True),
             'result': parsed,
             'error': parsed.get('error'),
-            'stdout': result.stdout,
+            'stdout': output,
             'stderr': result.stderr,
         }
 
@@ -273,7 +279,7 @@ tryCatch({{
             'success': False,
             'result': None,
             'error': f'JSON decode error: {e}',
-            'stdout': result.stdout[:500],
+            'stdout': (output or result.stdout)[:500],
             'stderr': result.stderr[:500],
         }
     except OSError as exc:
@@ -290,7 +296,9 @@ tryCatch({{
             'stderr': '',
         }
     finally:
-        os.unlink(script_path)
+        for temp_path in (script_path, output_path):
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +416,7 @@ def rma_random_effects(
     })
 
     r_code = f'''
-library(metafor)
+suppressPackageStartupMessages(library(metafor))
 data <- jsonlite::fromJSON('{data_json}')
 rma_fit <- rma(yi=data$yi, vi=data$vi, method=data$method, test=data$test)
 result <- list(
@@ -444,10 +452,11 @@ cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null")
         result = r_result['result']
         result.update(independence)
         result['test_distribution'] = 't' if result['test'] == 'knha' else 'normal'
-        result['inference_available'] = result['se'] > 0
+        se_val = result.get('se')
+        result['inference_available'] = bool(se_val is not None and np.isfinite(se_val) and se_val > 0)
         if not result['inference_available']:
             result.update(test_statistic=None, z_value=None, p_value=None)
-            result['warnings'] = ['KH 残差尺度为零，保留点估计和区间，不自动推断。']
+            result['warnings'] = ['KH 残差尺度为零或不可估计，保留点估计和区间，不自动推断。']
         else:
             result['warnings'] = []
         return result
@@ -565,10 +574,16 @@ def meta_regression(
     moderators: np.ndarray,
     method: str = 'REML',
     rscript_path: Optional[str] = None,
+    *,
+    knha: bool = True,
+    study_ids=None,
+    sampling_covariance=None,
 ) -> Dict:
     """metafor::rma() 混合效应模型（meta 回归）。
 
     检验连续型或分类型调节变量对效应量的影响。
+    与 ``rma_random_effects`` 一致，进入普通单层模型前会校验有限性、正方差、
+    独立研究标识与对角采样协方差。
 
     Parameters
     ----------
@@ -582,6 +597,12 @@ def meta_regression(
         估计方法，默认 'REML'。
     rscript_path : str, optional
         Rscript 路径。
+    knha : bool, optional
+        是否使用 Hartung-Knapp 校正，默认 True。
+    study_ids : sequence, optional
+        每效应所属研究；重复 ID 明确交接多层/多变量模型。
+    sampling_covariance : array-like, optional
+        只接受与 vi 一致的对角矩阵；非对角 V 明确交接多变量模型。
 
     Returns
     -------
@@ -590,23 +611,30 @@ def meta_regression(
          'R2': float, 'Qm': float, 'Qm_pvalue': float,
          'Qe': float, 'Qe_pvalue': float, 'backend': str}
     """
-    yi = np.asarray(effect_sizes, dtype=float)
-    vi = np.asarray(variances, dtype=float)
+    yi, vi = _validate_meta_inputs(effect_sizes, variances, min_studies=3)
+    independence = _check_independent_effects(vi, study_ids, sampling_covariance)
     mods = np.asarray(moderators, dtype=float)
     if mods.ndim == 1:
         mods = mods[:, np.newaxis]
+    if mods.ndim != 2 or mods.shape[0] != len(yi) or mods.shape[1] < 1:
+        raise ValueError('moderators 必须是与 effect_sizes 行数一致的 1D/2D 数值矩阵。')
+    if not np.all(np.isfinite(mods)):
+        raise ValueError('moderators 不能包含 NaN 或无穷值。')
+    if len(yi) <= mods.shape[1] + 1:
+        raise ValueError('meta 回归需要研究数大于调节变量数加截距自由度。')
 
     data_json = _json_for_r({
         'yi': yi.tolist(),
         'vi': vi.tolist(),
         'mods': mods.tolist(),
         'method': method,
+        'test': 'knha' if knha else 'z',
     })
 
     r_code = f'''
-library(metafor)
+suppressPackageStartupMessages(library(metafor))
 data <- jsonlite::fromJSON('{data_json}')
-rma_fit <- rma(yi=data$yi, vi=data$vi, mods=as.matrix(data$mods), method=data$method)
+rma_fit <- rma(yi=data$yi, vi=data$vi, mods=as.matrix(data$mods), method=data$method, test=data$test)
 result <- list(
     success = TRUE,
     coefficients = as.numeric(rma_fit$b),
@@ -622,6 +650,13 @@ result <- list(
     Qe_pvalue = as.numeric(rma_fit$QEp),
     tau2 = as.numeric(rma_fit$tau2),
     I2 = as.numeric(rma_fit$I2),
+    method = rma_fit$method,
+    requested_method = data$method,
+    knha = identical(rma_fit$test, "knha"),
+    test = rma_fit$test,
+    df = if (rma_fit$test == "knha") rma_fit$k - rma_fit$p else NULL,
+    r_version = R.version.string,
+    metafor_version = as.character(packageVersion("metafor")),
     backend = "metafor"
 )
 cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null"))
@@ -630,13 +665,16 @@ cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null")
     r_result = _run_r_script(r_code, rscript_path)
 
     if r_result['success'] and r_result['result'].get('success'):
-        return r_result['result']
+        result = r_result['result']
+        result.update(independence)
+        return result
 
     return {
         'success': False,
         'error': 'meta 回归需要 metafor。' + str(r_result.get('error', '')),
         'backend': 'none',
         'note': 'Python 回退不支持 meta 回归。请安装 R + metafor: install.packages("metafor")',
+        **independence,
     }
 
 
@@ -691,7 +729,7 @@ def egger_test(
     })
 
     r_code = f'''
-library(metafor)
+suppressPackageStartupMessages(library(metafor))
 data <- jsonlite::fromJSON('{data_json}')
 egger <- regtest(data$yi, vi=data$vi, model="lm", predictor="sei", ret.fit=TRUE)
 coefficients <- summary(egger$fit)$coefficients
@@ -778,6 +816,11 @@ def forest_plot(
     study_labels: Optional[List[str]] = None,
     output_path: str = 'forest_plot.png',
     rscript_path: Optional[str] = None,
+    *,
+    method: str = 'REML',
+    knha: bool = True,
+    study_ids=None,
+    sampling_covariance=None,
 ) -> Dict:
     """metafor::forest() 森林图生成。
 
@@ -793,17 +836,27 @@ def forest_plot(
         输出图片路径，默认 'forest_plot.png'。
     rscript_path : str, optional
         Rscript 路径。
+    method : str, optional
+        随机效应估计方法，默认 'REML'。
+    knha : bool, optional
+        是否使用 Hartung-Knapp 校正，默认 True。
+    study_ids : sequence, optional
+        每效应所属研究；重复 ID 明确交接多层模型。
+    sampling_covariance : array-like, optional
+        只接受与 vi 一致的对角矩阵。
 
     Returns
     -------
     Dict
         {'success': bool, 'output_path': str, 'backend': str}
     """
-    yi = np.asarray(effect_sizes, dtype=float)
-    vi = np.asarray(variances, dtype=float)
+    yi, vi = _validate_meta_inputs(effect_sizes, variances)
+    independence = _check_independent_effects(vi, study_ids, sampling_covariance)
 
     if study_labels is None:
         study_labels = [f'Study {i+1}' for i in range(len(yi))]
+    elif len(study_labels) != len(yi):
+        raise ValueError('study_labels 长度必须与 effect_sizes 一致。')
 
     # Windows 路径反斜杠会导致 JSON 词法错误，统一转为正斜杠
     output_abs = os.path.abspath(output_path).replace('\\', '/')
@@ -811,20 +864,24 @@ def forest_plot(
     data_json = _json_for_r({
         'yi': yi.tolist(),
         'vi': vi.tolist(),
-        'labels': study_labels,
+        'labels': list(study_labels),
         'output': output_abs,
+        'method': method,
+        'test': 'knha' if knha else 'z',
     })
 
     r_code = f'''
-library(metafor)
+suppressPackageStartupMessages(library(metafor))
 data <- jsonlite::fromJSON('{data_json}')
-rma_fit <- rma(yi=data$yi, vi=data$vi, method="REML", slab=data$labels)
+rma_fit <- rma(yi=data$yi, vi=data$vi, method=data$method, test=data$test, slab=data$labels)
 png(data$output, width=800, height=600, res=120)
 forest(rma_fit, xlab="Effect Size", header="Study")
 dev.off()
 result <- list(
     success = TRUE,
     output_path = data$output,
+    method = rma_fit$method,
+    test = rma_fit$test,
     backend = "metafor"
 )
 cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null"))
@@ -833,7 +890,9 @@ cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null")
     r_result = _run_r_script(r_code, rscript_path)
 
     if r_result['success'] and r_result['result'].get('success'):
-        return r_result['result']
+        result = r_result['result']
+        result.update(independence)
+        return result
 
     return {
         'success': False,
@@ -841,6 +900,7 @@ cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null")
         'backend': 'none',
         'error': '森林图生成需要 metafor。' + str(r_result.get('error', '')),
         'note': '请安装 R + metafor: install.packages("metafor")',
+        **independence,
     }
 
 
@@ -849,6 +909,10 @@ def funnel_plot(
     variances: np.ndarray,
     output_path: str = 'funnel_plot.png',
     rscript_path: Optional[str] = None,
+    *,
+    method: str = 'REML',
+    study_ids=None,
+    sampling_covariance=None,
 ) -> Dict:
     """metafor::funnel() 漏斗图生成。
 
@@ -860,14 +924,20 @@ def funnel_plot(
         效应量方差 (n_studies,)。
     output_path : str, optional
         输出图片路径。
+    method : str, optional
+        随机效应估计方法，默认 'REML'。
+    study_ids : sequence, optional
+        每效应所属研究；重复 ID 明确交接多层模型。
+    sampling_covariance : array-like, optional
+        只接受与 vi 一致的对角矩阵。
 
     Returns
     -------
     Dict
         {'success': bool, 'output_path': str, 'backend': str}
     """
-    yi = np.asarray(effect_sizes, dtype=float)
-    vi = np.asarray(variances, dtype=float)
+    yi, vi = _validate_meta_inputs(effect_sizes, variances)
+    independence = _check_independent_effects(vi, study_ids, sampling_covariance)
 
     # Windows 路径反斜杠会导致 JSON 词法错误，统一转为正斜杠
     output_abs = os.path.abspath(output_path).replace('\\', '/')
@@ -876,18 +946,20 @@ def funnel_plot(
         'yi': yi.tolist(),
         'vi': vi.tolist(),
         'output': output_abs,
+        'method': method,
     })
 
     r_code = f'''
-library(metafor)
+suppressPackageStartupMessages(library(metafor))
 data <- jsonlite::fromJSON('{data_json}')
-rma_fit <- rma(yi=data$yi, vi=data$vi, method="REML")
+rma_fit <- rma(yi=data$yi, vi=data$vi, method=data$method)
 png(data$output, width=600, height=600, res=120)
 funnel(rma_fit, xlab="Effect Size", ylab="Standard Error")
 dev.off()
 result <- list(
     success = TRUE,
     output_path = data$output,
+    method = rma_fit$method,
     backend = "metafor"
 )
 cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null"))
@@ -896,13 +968,16 @@ cat(jsonlite::toJSON(result, auto_unbox=TRUE, digits=NA, na="null", null="null")
     r_result = _run_r_script(r_code, rscript_path)
 
     if r_result['success'] and r_result['result'].get('success'):
-        return r_result['result']
+        result = r_result['result']
+        result.update(independence)
+        return result
 
     return {
         'success': False,
         'output_path': None,
         'backend': 'none',
         'error': '漏斗图生成需要 metafor。' + str(r_result.get('error', '')),
+        **independence,
     }
 
 
@@ -956,7 +1031,7 @@ def subgroup_analysis(
     })
 
     r_code = f'''
-library(metafor)
+suppressPackageStartupMessages(library(metafor))
 data <- jsonlite::fromJSON('{data_json}')
 rma_fit <- NULL
 if (length(unique(data$groups)) > 1 && length(data$yi) > length(unique(data$groups))) {{

@@ -147,14 +147,24 @@ def validate_effect_records(records, *, analysis_scale: str, independent_cluster
     }
 
 
+def _extract_proxy_records(data):
+    if isinstance(data, Mapping):
+        if {'site_id', 'proxy_id', 'ages', 'values'}.issubset(data):
+            return [data]
+        if '_multi_proxy_prepared' in data and isinstance(data.get('records'), list):
+            return list(data['records'])
+        return list(data.values())
+    return list(data)
+
+
 def _check_time_units(data, plan):
     if plan['design'] == 'multi_proxy':
-        records = list(data)
+        records = _extract_proxy_records(data)
     elif plan['design'] == 'time_series_stacking':
         records = list(data.values())
     else:
         records = [data]
-    declared = {row['age_unit'] for row in records if row.get('age_unit') is not None}
+    declared = {row['age_unit'] for row in records if isinstance(row, Mapping) and row.get('age_unit') is not None}
     if plan.get('age_unit'):
         declared.add(plan['age_unit'])
     if len(declared) > 1:
@@ -183,16 +193,24 @@ def run_analysis(plan: Mapping, data, *, source_files=(), **parameters) -> dict:
         effects = validate_effect_records(data, analysis_scale=plan['analysis_scale'], independent_cluster=plan['independent_cluster'], target=plan['target'])
         if effects['has_dependent_effects'] or len({r['study_id'] for r in effects['records']}) < len(effects['records']):
             raise ValueError('Repeated study/cluster effects require sampling V and a multilevel/multivariate model; ordinary pooling was not run.')
-        result = r_bridge.rma_random_effects(effects['yi'], effects['vi'], **parameters)
+        meta_params = dict(parameters)
+        meta_params.setdefault('study_ids', [row['study_id'] for row in effects['records']])
+        result = r_bridge.rma_random_effects(effects['yi'], effects['vi'], **meta_params)
         result.update(effect_records=effects['records'], n_effects=effects['n_effects'],
                       n_independent_clusters=effects['n_independent_clusters'], analysis_scale=plan['analysis_scale'])
     elif design == 'multi_proxy':
-        _check_time_units(data, plan)
+        records = _extract_proxy_records(data)
+        _check_time_units(records, plan)
         if plan['independent_cluster'] != 'site_id':
             raise ValueError('The bundled multi-proxy bootstrap implements site_id clusters only.')
-        raw_scale = [record.get('standardization', parameters.get('default_standardization', 'zscore')) == 'none' for record in data]
+        if plan['analysis_scale'] not in {'standardized', 'identity', 'raw'}:
+            raise ValueError("multi_proxy requires plan analysis_scale in {'standardized', 'identity', 'raw'}.")
+        raw_scale = [
+            str(record.get('standardization', parameters.get('default_standardization', 'zscore'))).strip().lower() == 'none'
+            for record in records
+        ]
         if (plan['analysis_scale'] == 'standardized' and any(raw_scale)
-                or plan['analysis_scale'] == 'identity' and not all(raw_scale)):
+                or plan['analysis_scale'] in {'identity', 'raw'} and not all(raw_scale)):
             raise ValueError('The plan analysis_scale must match the actual proxy transformations.')
         result = multi_proxy.multi_proxy_synthesis(data, target=plan['target'], **parameters)
     elif design == 'time_series_stacking':

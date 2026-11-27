@@ -48,8 +48,9 @@ venv.bak/
 Thumbs.db
 desktop.ini
 
-# Data files (keep out of version control)
+# Data files (keep out of version control, except bundled synthetic demos)
 *.csv
+!assets/examples/*.csv
 *.xlsx
 *.nc
 *.tif

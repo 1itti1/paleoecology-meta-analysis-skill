@@ -1,12 +1,15 @@
 ---
 name: paleoecology-meta-analysis
 description: >-
-  Audit and synthesize paleoecology and paleoclimate proxy records across sites
-  and proxy types. Use for chronology-ensemble alignment, common-target proxy
-  synthesis, calibration validation, event-window associations, and study-level
-  effect synthesis with explicit scales, independent clusters, and provenance.
-  Preserve archive-specific ecology and chronology; route unsupported dependent
-  effects or incompatible targets to a specialist or narrative synthesis.
+  Audit and synthesize paleoecology and paleoclimate proxy records (pollen,
+  charcoal, diatoms, foraminifera, isotopes, brGDGTs, sediment geochemistry)
+  across sites and proxy types. Use for Bacon/external chronology-ensemble
+  alignment, common-target multi-proxy synthesis, calibration validation,
+  event-window associations, and study-level meta-analysis (R/metafor or
+  Python fallback) with explicit scales, independent clusters, and SHA-256
+  provenance. Preserve archive-specific ecology and chronology; route
+  unsupported dependent effects or incompatible targets to a specialist or
+  narrative synthesis.
 ---
 
 # Generic paleoecology proxy synthesis
@@ -16,9 +19,35 @@ Start by identifying the estimand, archive, proxy type, chronology source, and
 dependence structure. Keep observed data, transformations, model outputs, and
 interpretations separate.
 
+## Cross-workspace invocation (any CWD)
+
+When running from a user's research workspace rather than this skill's own
+directory, invoke the bundled CLI directly with the skill directory path
+(no `PYTHONPATH` setup required), or install the skill once via
+`pip install -e <skill_dir>` to expose `paleo-meta` and `import scripts`:
+
+```bash
+# 1. Inspect Python dependencies and R/metafor availability
+python <skill_dir>/scripts/cli.py check-env
+
+# 2. Validate an analysis plan before fitting
+python <skill_dir>/scripts/cli.py validate-plan <path/to/analysis_plan.json>
+
+# 3. Run an end-to-end CSV/JSON workflow and export CSV + SHA-256 manifest
+python <skill_dir>/scripts/cli.py run \
+  --plan <skill_dir>/assets/analysis_plan.json \
+  --data <skill_dir>/assets/examples/synthetic_multi_proxy.csv \
+  --grid-start 0 --grid-end 200 --grid-step 50 \
+  --n-members 500 --seed 42 --lopo --output ./synthesis_out
+```
+
+All relative paths below (`assets/...`, `references/...`, `scripts/...`) refer
+to this skill's root directory.
+
 ## Choose an analysis route
 
 For a new analysis, adapt `assets/analysis_plan.json` and call
+`scripts/cli.py run` or
 `scripts.analysis_contracts.run_analysis(plan, data, **parameters)`. Read
 `references/analysis_contracts.md` for the field contract and handoff examples.
 The route validates the estimand, data level, analysis scale, independent
@@ -28,9 +57,10 @@ model. Keep this decision in the report.
 
 Use the low-level numerical helpers for a specified component or an existing
 validated workflow. A function being available does not establish that its
-assumptions hold. This skill includes its own compact routing and provenance
-implementation, informed by EasyMeta; it does not require EasyMeta to be
-installed or launch a full systematic review for a time-series task.
+assumptions hold. The compact routing, staged-extraction, and provenance
+contracts are self-contained inside this skill (conceptually inspired by
+methodological routing principles from EasyMeta, a separate evidence-synthesis
+workflow framework); no external review framework needs to be installed.
 
 ## Operating rules
 
@@ -134,7 +164,9 @@ Preferred order:
 2. Validate dimensions, monotonicity, age direction, calibration, and the
    number of members.
 3. Use `resample_to_grid` or
-   `scripts/_utils.py::interpolate_no_extrapolation` for each site/member.
+   `scripts/_utils.py::interpolate_no_extrapolation` for each site/member. Pass
+   `max_gap` whenever sedimentary hiatuses or large sampling gaps must remain
+   `NaN` rather than being linearly bridged.
 4. Use `age_ensemble_from_errors` only as a transparent sensitivity analysis
    when no posterior exists. Its output must be reported as perturbed-horizon
    uncertainty, not as a fitted chronology.
@@ -267,6 +299,11 @@ joint temporal framework when the scientific question is attribution.
 
 ## Module map
 
+- `scripts/cli.py`: cross-workspace CLI (`check-env`, `validate-plan`, `run`)
+  usable from any working directory or via the installed `paleo-meta` command.
+- `scripts/io_adapters.py`: strict CSV/TSV/Excel/JSON loaders for long-form
+  proxy tables, study-effect tables, paired/event tables, and CSV + manifest
+  exporters.
 - `scripts/analysis_contracts.py`: analysis routing, study-effect validation,
   guarded dispatch, explicit non-pooling/specialist output.
 - `scripts/provenance.py`: content/file fingerprints and actual-run manifests.

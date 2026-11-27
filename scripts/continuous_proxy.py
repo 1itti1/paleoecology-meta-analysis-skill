@@ -124,10 +124,15 @@ def standardize_continuous_proxy(
     if baseline_period is not None:
         if ages is None:
             raise ValueError('使用 baseline_period 时必须提供 ages。')
+        if len(baseline_period) != 2:
+            raise ValueError('baseline_period 必须是长度为 2 的 (start, end) 区间。')
+        start, end = float(baseline_period[0]), float(baseline_period[1])
+        if not np.isfinite(start) or not np.isfinite(end) or start > end:
+            raise ValueError('baseline_period 必须是有限且满足 start <= end 的数值区间。')
         ages = as_float_array(ages, 'ages', ndim=1, allow_nan=False)
         if len(ages) != len(arr):
             raise ValueError('ages 必须与 values 长度一致。')
-        mask = (ages >= baseline_period[0]) & (ages <= baseline_period[1])
+        mask = (ages >= start) & (ages <= end)
         baseline_data = arr[mask]
         if not np.any(np.isfinite(baseline_data)):
             raise ValueError('baseline_period 内没有有效观测。')
@@ -207,37 +212,43 @@ def calibrate_continuous_proxy(
         raise ValueError('calibration_x 至少需要两个不同值。')
     coeffs = None
 
+    if method not in {'linear', 'polynomial'}:
+        raise ValueError("method 须为 'linear'/'polynomial'")
+    if regression not in {'ols', 'sma'}:
+        raise ValueError("regression 须为 'ols'/'sma'")
+    if regression == 'sma' and method != 'linear':
+        raise ValueError("regression='sma' 仅支持 method='linear'，不支持多项式校准。")
+
     if regression == 'ols':
         if method == 'linear':
             slope, intercept, r, p, se = sp_stats.linregress(x, y)
-        elif method == 'polynomial':
+        else:
             coeffs = np.polyfit(x, y, 2)
             slope = np.nan
             intercept = np.nan
             r = np.nan
-        else:
-            raise ValueError(f"method 须为 'linear'/'polynomial'")
-    elif regression == 'sma':
+    else:
         # 标准化主轴回归 (Standardized Major Axis)
         # slope_sma = sign(r) * (sy/sx)
         sx, sy = np.std(x, ddof=1), np.std(y, ddof=1)
         if sx == 0 or sy == 0:
             raise ValueError('SMA 回归要求 x 和 y 都有非零方差。')
-        r = np.corrcoef(x, y)[0, 1]
+        r = float(np.corrcoef(x, y)[0, 1])
+        if not np.isfinite(r) or r == 0.0:
+            raise ValueError('SMA 回归要求 calibration_x 与 calibration_y 的相关系数非零。')
         slope = np.sign(r) * (sy / sx)
         intercept = np.mean(y) - slope * np.mean(x)
-    else:
-        raise ValueError(f"regression 须为 'ols'/'sma'")
 
     # 校准
-    if method == 'linear' or regression == 'sma':
+    if method == 'linear':
         calibrated = slope * proxy + intercept
+        predicted = slope * x + intercept
     else:
         calibrated = np.polyval(coeffs, proxy)
+        predicted = np.polyval(coeffs, x)
 
-    # 校准集 RMSEP
-    predicted = slope * x + intercept if method == 'linear' or regression == 'sma' else np.polyval(coeffs, x)
-    rmsep_val = np.sqrt(np.mean((predicted - y) ** 2))
+    # 训练集表观误差（apparent RMSE）；样本外预测精度请通过 cross_validate_calibration 评估
+    rmse_apparent = float(np.sqrt(np.mean((predicted - y) ** 2)))
     ss_res = np.sum((predicted - y) ** 2)
     ss_tot = np.sum((y - np.mean(y)) ** 2)
     r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
@@ -247,10 +258,13 @@ def calibrate_continuous_proxy(
         'slope': float(slope),
         'intercept': float(intercept),
         'r2': float(r2),
-        'rmsep': float(rmsep_val),
+        'rmse_apparent': rmse_apparent,
+        'rmsep': rmse_apparent,  # 历史兼容键：此为训练集表观 RMSE，非样本外 RMSEP
+        'error_type': 'in_sample_apparent_rmse',
         'method': method,
         'regression': regression,
         'coefficients': coeffs.tolist() if coeffs is not None else None,
+        'warning': 'calibrate_continuous_proxy 返回的 rmse_apparent/rmsep 为训练集样本内拟合误差，不可直接当作预测精度；请使用 cross_validate_calibration 获取样本外 RMSEP。',
     }
 
 
@@ -264,6 +278,7 @@ def composite_continuous_proxy(
     n_members: int = 500,
     random_state: Optional[Union[int, np.random.Generator]] = None,
     chronology_groups: Optional[Sequence[str]] = None,
+    max_gap: Optional[float] = None,
 ) -> Dict:
     """连续值代理多站点合成（含年龄不确定性传播）。
 
@@ -363,7 +378,7 @@ def composite_continuous_proxy(
             if errors[s] > 0:
                 values_s = values_s + rng.normal(0, errors[s], size=len(values_s))
             resampled[s] = interpolate_no_extrapolation(
-                ages_s, values_s, grid, name=f'site_{s}'
+                ages_s, values_s, grid, name=f'site_{s}', max_gap=max_gap,
             )
         return weighted_nanmean(resampled, weights_arr)
 
@@ -610,11 +625,15 @@ def proxy_comparison(
     n_boot: int = 10000,
     agreement_threshold: Optional[float] = None,
     random_state: Optional[Union[int, np.random.Generator]] = None,
+    *,
+    bootstrap_method: str = 'iid',
+    block_length: Optional[int] = None,
 ) -> Dict:
     """双代理交叉验证：评估两个独立代理的一致性。
 
     当两个独立代理（如 δDwax 和 brGDGTs）重建同一气候变量时，
-    其一致性是结论可信度的重要证据。
+    其一致性是结论可信度的重要证据。若输入为时间序列，建议提供 ``ages``
+    并使用 ``bootstrap_method='block'`` 以避免时间自相关低估置信区间。
 
     Parameters
     ----------
@@ -623,9 +642,13 @@ def proxy_comparison(
     proxy_b_values : np.ndarray
         代理 B 值 (n,)。
     ages : np.ndarray, optional
-        年龄数组，用于时序图。
+        年龄数组；提供时按年龄排序，便于块重抽保留时间邻接结构。
     n_boot : int, optional
         Bootstrap 次数，默认 10000。
+    bootstrap_method : {'iid', 'block'}, optional
+        重抽方法，默认 ``'iid'``（保持向后兼容）；时间序列建议显式选用 ``'block'``。
+    block_length : int, optional
+        块重抽时的块长度；默认按立方根启发式估算。
 
     Returns
     -------
@@ -633,57 +656,121 @@ def proxy_comparison(
         {'correlation': float, 'ci_lower': float, 'ci_upper': float,
          'agreement': bool, 'mean_diff': float, 'method': str}
     """
+    import warnings
     from scipy.stats import bootstrap
 
     a = as_float_array(proxy_a_values, 'proxy_a_values', ndim=1)
     b = as_float_array(proxy_b_values, 'proxy_b_values', ndim=1)
     if len(a) != len(b):
         raise ValueError('两个代理序列长度必须一致。')
-    valid = np.isfinite(a) & np.isfinite(b)
-    a, b = a[valid], b[valid]
+    if bootstrap_method not in {'iid', 'block'}:
+        raise ValueError("bootstrap_method 须为 'iid' 或 'block'。")
+    if isinstance(n_boot, (bool, np.bool_)) or not isinstance(n_boot, (int, np.integer)) or n_boot < 100:
+        raise ValueError('n_boot 必须为至少 100 的整数。')
+
+    warning_messages = []
+    if ages is not None:
+        age_arr = as_float_array(ages, 'ages', ndim=1, allow_nan=False)
+        if len(age_arr) != len(a):
+            raise ValueError('ages 长度必须与代理序列一致。')
+        valid = np.isfinite(a) & np.isfinite(b)
+        age_arr, a, b = age_arr[valid], a[valid], b[valid]
+        order = np.argsort(age_arr, kind='stable')
+        a, b = a[order], b[order]
+        if bootstrap_method == 'iid':
+            warning_messages.append(
+                '提供了 ages 但使用 IID bootstrap；若序列存在时间自相关，置信区间和参数化 p 值可能偏乐观，建议显式使用 bootstrap_method="block"。'
+            )
+    else:
+        valid = np.isfinite(a) & np.isfinite(b)
+        a, b = a[valid], b[valid]
+
     if len(a) < 3:
         raise ValueError('代理比较至少需要三个共同有限观测。')
+    if np.std(a) == 0 or np.std(b) == 0:
+        raise ValueError('代理比较要求两个序列均有非零方差。')
 
     # Pearson 相关
     r, p = sp_stats.pearsonr(a, b)
 
-    # Bootstrap 置信区间
+    # 数值稳定的中心化相关系数统计量，避免 mx2 - mx**2 灾难性抵消导致 sqrt(负值)
     def corr_stat(x, y, axis=-1):
-        mx = np.mean(x, axis=axis)
-        my = np.mean(y, axis=axis)
-        mx2 = np.mean(x * x, axis=axis)
-        my2 = np.mean(y * y, axis=axis)
-        mxy = np.mean(x * y, axis=axis)
-        cov = mxy - mx * my
-        sx = np.sqrt(mx2 - mx ** 2)
-        sy = np.sqrt(my2 - my ** 2)
-        return np.divide(cov, sx * sy, out=np.full_like(cov, np.nan, dtype=float), where=(sx > 0) & (sy > 0))
+        dx = x - np.mean(x, axis=axis, keepdims=True)
+        dy = y - np.mean(y, axis=axis, keepdims=True)
+        ssx = np.sum(dx * dx, axis=axis)
+        ssy = np.sum(dy * dy, axis=axis)
+        denom = np.sqrt(np.maximum(ssx, 0.0) * np.maximum(ssy, 0.0))
+        num = np.sum(dx * dy, axis=axis)
+        return np.divide(num, denom, out=np.full_like(denom, np.nan, dtype=float), where=denom > 0)
 
-    try:
-        result = bootstrap(
-            (a, b), statistic=corr_stat,
-            n_resamples=n_boot, method='BCa',
-            confidence_level=0.95, paired=True,
-            random_state=get_rng(random_state),
-        )
-        ci_lower = result.confidence_interval.low
-        ci_upper = result.confidence_interval.high
-    except Exception as exc:
-        raise ValueError(f'代理相关系数 bootstrap 失败：{exc}') from exc
+    rng = get_rng(random_state)
+    used_block_length = 1
+    if bootstrap_method == 'block':
+        n = len(a)
+        if block_length is None:
+            used_block_length = max(1, int(np.ceil(n ** (1 / 3))))
+        else:
+            if isinstance(block_length, (bool, np.bool_)) or not isinstance(block_length, (int, np.integer)) or not 1 <= block_length <= n:
+                raise ValueError('block_length 必须为位于 [1, n] 的整数。')
+            used_block_length = int(block_length)
+        n_blocks = int(np.ceil(n / used_block_length))
+        replicates = np.empty(n_boot, dtype=float)
+        for i in range(n_boot):
+            starts = rng.integers(0, n, size=n_blocks)
+            idx = ((starts[:, None] + np.arange(used_block_length)) % n).ravel()[:n]
+            replicates[i] = corr_stat(a[idx], b[idx], axis=-1)
+        finite_rep = replicates[np.isfinite(replicates)]
+        if len(finite_rep) < max(20, int(0.5 * n_boot)):
+            raise ValueError('块 bootstrap 中有效相关系数样本不足，请检查方差或减小 block_length。')
+        ci_lower, ci_upper = np.quantile(finite_rep, [0.025, 0.975])
+        ci_method = 'paired Pearson association + circular_block_percentile'
+        p_out = None
+    else:
+        try:
+            result = bootstrap(
+                (a, b), statistic=corr_stat,
+                n_resamples=n_boot, method='BCa',
+                confidence_level=0.95, paired=True,
+                random_state=rng,
+            )
+            ci_lower = float(result.confidence_interval.low)
+            ci_upper = float(result.confidence_interval.high)
+            if not (np.isfinite(ci_lower) and np.isfinite(ci_upper)):
+                raise ValueError('BCa 区间退化或非有限。')
+            ci_method = 'paired Pearson association + BCa'
+        except (ValueError, FloatingPointError) as exc:
+            warning_messages.append(f'BCa 计算退化，改用 percentile 区间：{exc}')
+            warnings.warn(warning_messages[-1], RuntimeWarning, stacklevel=2)
+            result = bootstrap(
+                (a, b), statistic=corr_stat,
+                n_resamples=n_boot, method='percentile',
+                confidence_level=0.95, paired=True,
+                random_state=rng,
+            )
+            ci_lower = float(result.confidence_interval.low)
+            ci_upper = float(result.confidence_interval.high)
+            if not (np.isfinite(ci_lower) and np.isfinite(ci_upper)):
+                raise ValueError(f'代理相关系数 bootstrap 产生非有限区间：{exc}') from exc
+            ci_method = 'paired Pearson association + percentile_fallback'
+        p_out = float(p)
 
     mean_diff = np.mean(a - b)
     rmse = np.sqrt(np.mean((a - b) ** 2))
-    agreement = None if agreement_threshold is None else abs(mean_diff) <= agreement_threshold
+    agreement = None if agreement_threshold is None else bool(abs(mean_diff) <= agreement_threshold)
 
     return {
         'correlation': float(r),
-        'p_value': float(p),
+        'p_value': p_out,
         'ci_lower': float(ci_lower),
         'ci_upper': float(ci_upper),
         'agreement': agreement,
         'mean_diff': float(mean_diff),
         'rmse': float(rmse),
-        'method': 'paired Pearson association + BCa',
-        'n_boot': n_boot,
+        'method': ci_method,
+        'bootstrap_method': bootstrap_method,
+        'block_length': used_block_length,
+        'n_valid': int(len(a)),
+        'n_boot': int(n_boot),
         'agreement_threshold': agreement_threshold,
+        'warnings': warning_messages,
     }

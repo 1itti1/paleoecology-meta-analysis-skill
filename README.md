@@ -6,20 +6,49 @@ proxy-agnostic: pollen, diatoms, foraminifera, plant macrofossils, charcoal,
 biomarkers, isotopes, and other stratigraphic records can use the same data
 contract while retaining archive-specific assumptions.
 
-> Development release: 2.3.0. The package is a reproducible starting point,
+> Release: 2.4.0. The package is a reproducible starting point,
 > not a substitute for archive-specific age modelling, proxy ecology, or
 > expert review.
 
-This checkout includes unreleased EasyMeta-inspired analysis contracts and
-numerical corrections. See the plan-first example and migration notes below.
-EasyMeta is not a runtime dependency.
+## What changed in 2.4
 
-## Plan-first usage
+- **Packaging & cross-workspace CLI**: added `pyproject.toml` (`paleo-meta` entry point),
+  `scripts/cli.py` (`check-env`, `validate-plan`, `run`), `scripts/io_adapters.py`
+  for CSV/TSV/Excel/JSON input/output, bundled synthetic demo CSVs under
+  `assets/examples/`, and GitHub Actions CI.
+- **Hardened numerical & statistical paths**:
+  - fixed `harmonize_names()` duplicate-column merge corruption and preserved all-`NaN` rows (`min_count=1`);
+  - fixed `check_normality_bootstrap()` passing unfiltered `NaN` arrays to Shapiro-Wilk / D'Agostino-Pearson;
+  - fixed `provenance._canonical()` support for pandas `DataFrame`/`Series`/`Index` and `np.random.Generator`, and switched code fingerprints to repo-relative paths;
+  - aligned `analysis_contracts.py` scale validation (`identity`/`raw`) with `multi_proxy.py` and rejected unsupported `polynomial + sma` calibration;
+  - separated in-sample apparent RMSE (`rmse_apparent`) from out-of-sample RMSEP in `calibrate_continuous_proxy()`;
+  - fixed `proxy_comparison()` catastrophic cancellation, wired its `ages` parameter, and added optional circular-block bootstrap;
+  - fixed NaN handling in `multi_method_cross_validation()`, added `max_gap` hiatus protection to interpolation, vectorized diagonal/Cholesky measurement noise in `multi_proxy_synthesis()`, added small-site bootstrap warnings, and hardened `r_bridge.py` (temp-file JSON transport immune to `.Rprofile` chatter plus validation/independence guards for `meta_regression`, `forest_plot`, and `funnel_plot`).
 
-The recommended entry point is now `run_analysis()`: declare the quantity to
+## Plan-first usage (CLI or Python)
+
+Install once (editable install exposes both `paleo-meta` and `import scripts`
+from any working directory):
+
+```bash
+python -m pip install -e .
+```
+
+Or run the bundled CLI directly from any workspace without changing directory:
+
+```bash
+python <skill_dir>/scripts/cli.py check-env
+python <skill_dir>/scripts/cli.py run \
+  --plan <skill_dir>/assets/analysis_plan.json \
+  --data <skill_dir>/assets/examples/synthetic_multi_proxy.csv \
+  --grid-start 0 --grid-end 200 --grid-step 50 \
+  --n-members 200 --seed 42 --lopo --output ./demo_out
+```
+
+Python API entry point (`run_analysis()`): declare the quantity to
 estimate, the analysis scale, independent replication and dependence before
-running a numerical method. From the repository root, after installing
-`requirements.txt`, this complete synthetic example uses the bundled plan:
+running a numerical method. From the repository root (or after `pip install -e .`),
+this synthetic example uses the bundled plan:
 
 ```python
 import json
@@ -304,7 +333,9 @@ targets or silently infer the direction of a proxy response.
 
 | Module | Purpose |
 |---|---|
-| `scripts/preprocessing.py` | Age-ensemble consumption, perturbation sensitivity, standardization, safe interpolation, naming, bias documentation |
+| `scripts/cli.py` | Cross-workspace CLI (`check-env`, `validate-plan`, `run`) and `paleo-meta` entry point |
+| `scripts/io_adapters.py` | Strict CSV/TSV/Excel/JSON loaders and structured CSV + manifest exporters |
+| `scripts/preprocessing.py` | Age-ensemble consumption, perturbation sensitivity, standardization, safe interpolation (`max_gap`), naming, bias documentation |
 | `scripts/analysis_contracts.py` | Executable routing, staged effect validation, independent-cluster checks, guarded dispatch |
 | `scripts/provenance.py` | Input, parameter, code, source-file and output fingerprints; package versions |
 | `scripts/synthesis.py` | SCC, DCC, CPS, PAI, descriptive GAM/LOESS, Monte Carlo ensembles |

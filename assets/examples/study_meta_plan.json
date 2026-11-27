@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "product": "quantitative_synthesis",
+  "target": "temperature",
+  "estimand": "mean_temperature_anomaly",
+  "data_level": "study_effects",
+  "design": "study_meta",
+  "analysis_scale": "identity",
+  "independent_cluster": "study_id",
+  "dependence": "independent",
+  "sampling_covariance": "not_needed_verified",
+  "pooling_eligible": true,
+  "pooling_reason": null
+}

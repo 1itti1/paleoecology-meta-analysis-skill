@@ -482,9 +482,15 @@ def multi_method_cross_validation(
         {'results': dict (method -> ensemble array), 'consistency': float, 'methods': list}
     """
     records_arr = as_float_array(records, 'records', ndim=2)
-    age_arr = as_float_array(age_ensembles, 'age_ensembles', ndim=2, allow_nan=False)
-    if age_arr.shape[1] != records_arr.shape[1]:
-        raise ValueError('age_ensembles 与 records 的样本维度必须一致。')
+    age_arr = as_float_array(age_ensembles, 'age_ensembles', ndim=None, allow_nan=False)
+    if age_arr.ndim == 2:
+        if age_arr.shape[1] != records_arr.shape[1]:
+            raise ValueError('age_ensembles 与 records 的样本维度必须一致。')
+    elif age_arr.ndim == 3:
+        if age_arr.shape[0] != records_arr.shape[0] or age_arr.shape[2] != records_arr.shape[1]:
+            raise ValueError('逐站点 age_ensembles 必须为 (n_sites, n_ensemble, n_depths)。')
+    else:
+        raise ValueError('age_ensembles 必须为 2D 或 3D 数组。')
     errors = as_float_array(proxy_errors, 'proxy_errors', ndim=1, allow_nan=False)
     if len(errors) != records_arr.shape[0]:
         raise ValueError('proxy_errors 必须按站点提供。')
@@ -513,7 +519,7 @@ def multi_method_cross_validation(
                 return scc_composite(resampled)['composite']
             if _method == 'cps':
                 return cps_composite(resampled, baseline_mean, baseline_std)['composite']
-            mean_curve = np.nanmean(resampled, axis=0)
+            mean_curve = weighted_nanmean(resampled)
             return gam_composite(time_grid, mean_curve)['predicted']
 
         ens = monte_carlo_ensemble(
@@ -522,15 +528,25 @@ def multi_method_cross_validation(
         )
         results[method] = ens['ensembles']
 
-    # 一致性：各方法中位数曲线的成对相关系数均值
-    medians = {m: np.median(v, axis=0) for m, v in results.items()}
+    # 一致性：各方法按有效成员计算中位数曲线，在共同有限网格上求成对相关系数均值
+    medians = {}
+    for m, v in results.items():
+        med = np.full(v.shape[1], np.nan, dtype=float)
+        for col_idx in range(v.shape[1]):
+            col = v[:, col_idx]
+            finite_col = col[np.isfinite(col)]
+            if len(finite_col):
+                med[col_idx] = float(np.median(finite_col))
+        medians[m] = med
     method_list = list(medians.keys())
     corrs = []
     for i in range(len(method_list)):
         for j in range(i + 1, len(method_list)):
-            r = np.corrcoef(medians[method_list[i]], medians[method_list[j]])[0, 1]
-            corrs.append(r)
-    consistency = np.mean(corrs) if corrs else np.nan
+            a, b = medians[method_list[i]], medians[method_list[j]]
+            valid = np.isfinite(a) & np.isfinite(b)
+            if int(valid.sum()) >= 2 and np.std(a[valid]) > 0 and np.std(b[valid]) > 0:
+                corrs.append(float(np.corrcoef(a[valid], b[valid])[0, 1]))
+    consistency = float(np.mean(corrs)) if corrs else np.nan
 
     return {
         'results': results,

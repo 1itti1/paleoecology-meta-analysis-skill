@@ -74,17 +74,47 @@ def prepare_interpolation(
     return x, y
 
 
-def interpolate_no_extrapolation(ages, values, time_grid, *, name: str = "series") -> np.ndarray:
+def interpolate_no_extrapolation(
+    ages,
+    values,
+    time_grid,
+    *,
+    name: str = "series",
+    max_gap: Optional[float] = None,
+) -> np.ndarray:
     """Interpolate in age space and return NaN outside the observed range.
 
     The grid may be increasing or decreasing; the returned array preserves its
     original order.  Silent edge-value extrapolation is deliberately avoided.
+    When ``max_gap`` is provided, grid points lying strictly inside an interval
+    between consecutive observed ages wider than ``max_gap`` return ``NaN``
+    rather than linearly bridging a hiatus or large sampling gap.
     """
     x, y = prepare_interpolation(ages, values, name=name)
     grid = as_float_array(time_grid, "time_grid", ndim=1, allow_nan=False)
+    if max_gap is not None:
+        if (
+            isinstance(max_gap, (bool, np.bool_))
+            or not np.isscalar(max_gap)
+            or not np.isfinite(max_gap)
+            or float(max_gap) <= 0
+        ):
+            raise ValueError("max_gap 必须为正的有限数值或 None。")
+        max_gap = float(max_gap)
     order = np.argsort(grid, kind="mergesort")
     sorted_grid = grid[order]
     out_sorted = np.interp(sorted_grid, x, y, left=np.nan, right=np.nan)
+    if max_gap is not None:
+        right_idx = np.searchsorted(x, sorted_grid, side="left")
+        in_interior = (right_idx > 0) & (right_idx < len(x))
+        # Exact hits on observed ages are never masked by a neighbouring gap.
+        exact_hit = np.zeros(len(sorted_grid), dtype=bool)
+        exact_hit[right_idx < len(x)] = sorted_grid[right_idx < len(x)] == x[right_idx[right_idx < len(x)]]
+        check = in_interior & ~exact_hit
+        if np.any(check):
+            gaps = x[right_idx[check]] - x[right_idx[check] - 1]
+            masked_positions = np.flatnonzero(check)[gaps > max_gap]
+            out_sorted[masked_positions] = np.nan
     out = np.empty_like(out_sorted)
     out[order] = out_sorted
     return out
