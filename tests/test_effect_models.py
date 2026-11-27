@@ -221,7 +221,8 @@ class IndependentModelTests(unittest.TestCase):
         result = r_bridge._rma_python_fallback([.1, .3], [.01, .01])
         critical = math.tan(math.pi * (.975 - .5))
         self.assertAlmostEqual(result['se'], .1, places=14)
-        self.assertAlmostEqual(result['ci_lower'], .2 - critical * .1, places=12)
+        # SciPy <=1.15 (Python 3.10) uses Cephes stdtrit with ~2.6e-10 error at df=1.
+        self.assertAlmostEqual(result['ci_lower'], .2 - critical * .1, places=10)
         self.assertAlmostEqual(result['p_value'], 1 - 2 * math.atan(2) / math.pi, places=14)
         self.assertEqual((result['knha'], result['test'], result['df']), (True, 'knha', 1))
 
@@ -433,7 +434,9 @@ class OptionalMetaforComparisons(unittest.TestCase):
                     reference = r_bridge._rma_python_fallback(y, v, knha=kh)
                     self.assertEqual(actual['backend'], 'metafor', actual)
                     for key in ('pooled_effect', 'se', 'ci_lower', 'ci_upper', 'p_value', 'tau2', 'I2', 'Q'):
-                        np.testing.assert_allclose(actual[key], reference[key], rtol=1e-12, atol=1e-13, err_msg=key)
+                        # Tolerate Cephes t.ppf (~2.6e-10 at df=1) on SciPy <=1.15 (Python 3.10).
+                        tol = (1e-9, 1e-10) if key in ('ci_lower', 'ci_upper') else (1e-12, 1e-13)
+                        np.testing.assert_allclose(actual[key], reference[key], rtol=tol[0], atol=tol[1], err_msg=key)
                     self.assertEqual(actual['test'], reference['test'])
                     self.assertEqual(actual['df'], reference['df'])
                     self.assertIn('metafor_version', actual)
